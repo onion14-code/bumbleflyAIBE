@@ -37,36 +37,53 @@ public class ChatbotServiceImpl implements ChatbotService {
     private final ChatSessionRepository sessionRepo;
     private final ChatMessageRepository messageRepo;
 
-    // ===== US17 guardrails =====
+    // ===== Guardrails =====
     private static final int MAX_KEYWORDS_CHARS = 80;
     private static final int MAX_KEYWORDS_WORDS = 8;
-
-    // ✅ relevance should be stricter (meaningful tokens)
-    // NOTE: Keep as 1 to avoid false negatives on short materials.
     private static final int MIN_RELEVANT_HITS = 1;
-
     private static final int MAX_CONTEXT_CHARS = 1800;
-
-    // ✅ make reply shorter & vaguer
     private static final int MAX_REPLY_CHARS = 520;
     private static final int MAX_BULLETS = 5;
     private static final int MIN_BULLETS = 3;
 
+    private static final String OUT_OF_SCOPE_MESSAGE =
+            "Nội dung này không nằm trong tài liệu hiện tại nên mình không thể hỗ trợ.";
+
+    private static final String NO_ANSWER_MESSAGE =
+            "Mình không thể cung cấp đáp án. Hãy thử suy nghĩ lại các khái niệm liên quan.";
+
     /**
-     * ✅ Stop words để tránh match linh tinh kiểu: "là", "ai", "gì", "the", ...
-     * Bổ sung thêm nhóm từ chung chung hay làm relevance pass sai ("bằng", "mấy", "bao nhiêu"...)
+     * Stop words để tránh match linh tinh.
      */
     private static final Set<String> STOP_WORDS = Set.of(
             "la", "là", "ai", "gi", "gì", "nao", "nào",
             "the", "a", "an", "and", "or",
-
-            // ✅ VN generic (hay làm relevance bị pass sai)
             "bang", "bằng", "may", "mấy", "bao", "nhiêu", "baonhieu",
             "cai", "cái", "nay", "này", "do", "đó", "noi", "nói", "ve", "về",
-            "cho", "giup", "giúp","mày","tao"
+            "cho", "giup", "giúp", "mày", "tao", "toi", "tôi",
+            "cua", "của", "mot", "một", "nhung", "những", "cac", "các"
     );
 
-    // ================= PUBLIC API =================
+    /**
+     * Một số từ khóa lập trình phổ biến để chặn bớt câu hỏi ngoài domain.
+     * Đây chỉ là lớp guard bổ sung, source of truth chính vẫn là context.
+     */
+    private static final Set<String> PROGRAMMING_TERMS = Set.of(
+            "java", "spring", "springboot", "react", "javascript", "typescript",
+            "html", "css", "sql", "mysql", "postgresql", "mongodb",
+            "api", "rest", "json", "http", "https", "jwt",
+            "class", "object", "interface", "abstract", "extends", "implements",
+            "inheritance", "polymorphism", "encapsulation", "abstraction", "oop",
+            "method", "function", "variable", "constant", "parameter",
+            "array", "list", "map", "hashmap", "set", "queue", "stack", "tree",
+            "loop", "for", "while", "if", "else", "switch",
+            "exception", "thread", "process", "memory", "heap", "stacktrace",
+            "database", "table", "column", "entity", "repository", "service", "controller",
+            "algorithm", "datastructure", "framework", "library", "module", "package",
+            "frontend", "backend", "fullstack", "component", "hook", "state", "props",
+            "gradle", "maven", "docker", "nginx", "server", "client", "authentication",
+            "authorization", "token", "cache", "redis"
+    );
 
     @Override
     public ChatSessionResponse startSession(Long materialId) {
@@ -110,67 +127,52 @@ public class ChatbotServiceImpl implements ChatbotService {
         String validatedKeywords = validateKeywords(keywords);
         LearningMaterial material = session.getMaterial();
 
-        // ✅ luôn lưu message của user để UI render lịch sử ổn định
         saveMessage(session, SenderType.USER, validatedKeywords);
 
-        // ✅ hard-block rõ ràng ngoài phạm vi (toán cơ bản/định danh/người nổi tiếng...)
         if (isClearlyOutOfScope(validatedKeywords)) {
-            String msg = notInMaterialAnswer(validatedKeywords);
-            saveMessage(session, SenderType.AI, msg);
-
-            ChatAskResponse res = new ChatAskResponse();
-            res.setSessionId(sessionId);
-            res.setAnswer(msg);
-            return res;
+            return saveAndBuildAnswer(session, sessionId, OUT_OF_SCOPE_MESSAGE);
         }
 
-        // ✅ relevance check: dùng meaningful tokens để tránh pass sai
+        if (!looksProgrammingRelated(validatedKeywords, material.getExtractedText())) {
+            return saveAndBuildAnswer(session, sessionId, OUT_OF_SCOPE_MESSAGE);
+        }
+
         int hits = countKeywordHits(material.getExtractedText(), validatedKeywords);
         if (hits < MIN_RELEVANT_HITS) {
-            String msg = notInMaterialAnswer(validatedKeywords);
-            saveMessage(session, SenderType.AI, msg);
-
-            ChatAskResponse res = new ChatAskResponse();
-            res.setSessionId(sessionId);
-            res.setAnswer(msg);
-            return res;
+            return saveAndBuildAnswer(session, sessionId, OUT_OF_SCOPE_MESSAGE);
         }
 
-        // ✅ build context cũng phải meaningful, tránh match "AI" / "là" / "ai" linh tinh
         String context = buildContext(material.getExtractedText(), validatedKeywords);
-
-        // ✅ nếu context rỗng => coi như out-of-scope
-        if (context == null || context.isBlank()) {
-            String msg = notInMaterialAnswer(validatedKeywords);
-            saveMessage(session, SenderType.AI, msg);
-
-            ChatAskResponse res = new ChatAskResponse();
-            res.setSessionId(sessionId);
-            res.setAnswer(msg);
-            return res;
+        if (context.isBlank()) {
+            return saveAndBuildAnswer(session, sessionId, OUT_OF_SCOPE_MESSAGE);
         }
 
         String prompt = buildPrompt(validatedKeywords, context);
-
         String aiAnswer = responsesClient.generateText(prompt);
         aiAnswer = postFilter(aiAnswer, validatedKeywords);
 
-        // save AI message
-        saveMessage(session, SenderType.AI, aiAnswer);
+        return saveAndBuildAnswer(session, sessionId, aiAnswer);
+    }
+
+    // ================= PUBLIC FLOW HELPERS =================
+
+    private ChatAskResponse saveAndBuildAnswer(ChatSession session, Long sessionId, String answer) {
+        saveMessage(session, SenderType.AI, answer);
 
         ChatAskResponse res = new ChatAskResponse();
         res.setSessionId(sessionId);
-        res.setAnswer(aiAnswer);
+        res.setAnswer(answer);
         return res;
     }
 
-    // ================= INTERNAL HELPERS =================
+    // ================= SECURITY / SESSION =================
 
     private User getCurrentUser() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null || auth.getName() == null) {
             throw unauthorized("Unauthenticated");
         }
+
         return userRepo.findByEmail(auth.getName())
                 .orElseThrow(() -> unauthorized("User not found"));
     }
@@ -178,9 +180,11 @@ public class ChatbotServiceImpl implements ChatbotService {
     private ChatSession getSessionOrThrow(Long sessionId, User user) {
         ChatSession session = sessionRepo.findById(sessionId)
                 .orElseThrow(() -> notFound("Chat session not found"));
+
         if (!session.getUser().getId().equals(user.getId())) {
             throw forbidden("Not your chat session");
         }
+
         return session;
     }
 
@@ -192,65 +196,100 @@ public class ChatbotServiceImpl implements ChatbotService {
         messageRepo.save(msg);
     }
 
+    // ================= INPUT VALIDATION =================
+
     /**
-     * ✅ Khi user hỏi ngoài phạm vi tài liệu hiện tại
+     * Chỉ cho nhập keyword ngắn, không phải câu hỏi đầy đủ.
      */
-    private String notInMaterialAnswer(String keywords) {
-        return "Nội dung bạn vừa hỏi không tồn tại trong tài liệu/bài quiz hiện tại, nên mình không thể hỗ trợ phần này.";
+    private String validateKeywords(String raw) {
+        String s = safe(raw).trim();
+
+        if (s.isBlank()) {
+            throw badRequest("Vui lòng nhập từ khóa");
+        }
+
+        if (s.length() > MAX_KEYWORDS_CHARS) {
+            throw badRequest("Từ khóa quá dài");
+        }
+
+        if (s.contains("\n") || s.contains("\r") || s.contains("\t")) {
+            throw badRequest("Không được dán nguyên câu hỏi");
+        }
+
+        if (s.matches(".*[?.!:;].*")) {
+            throw badRequest("Chỉ nhập từ khóa, không nhập dạng câu hỏi");
+        }
+
+        if (!s.matches("^[\\p{L}\\p{N}\\s,_\\-+/]+$")) {
+            throw badRequest("Từ khóa chứa ký tự không hợp lệ");
+        }
+
+        String[] words = s.split("\\s+");
+        if (words.length > MAX_KEYWORDS_WORDS) {
+            throw badRequest("Quá nhiều từ khóa");
+        }
+
+        return String.join(" ", words);
     }
 
     /**
-     * ✅ Hard block các input rõ ràng ngoài phạm vi tài liệu (toán cơ bản/định danh/người nổi tiếng...)
-     * Mục tiêu: không để các từ khóa generic như "bằng", "mấy" làm pass relevance.
+     * Hard-block các input rõ ràng ngoài phạm vi.
      */
     private boolean isClearlyOutOfScope(String keywords) {
         String s = normalizeSpaces(keywords).toLowerCase(Locale.ROOT);
 
-        // detect arithmetic like "1+1", "2 * 3", "10/2"
         boolean looksMath = s.matches(".*\\d+\\s*[+\\-*/]\\s*\\d+.*");
+        boolean looksIdentity = s.contains("tao la ai")
+                || s.contains("toi la ai")
+                || s.contains("tôi là ai");
+        boolean looksCelebrity = s.contains("son tung")
+                || s.contains("sơn tùng")
+                || s.contains("jack")
+                || s.contains("blackpink");
+        boolean asksWorldKnowledge = s.contains("thủ đô")
+                || s.contains("tổng thống")
+                || s.contains("ca sĩ")
+                || s.contains("diễn viên");
 
-        // common identity / celebrity bait (có thể mở rộng sau)
-        boolean looksIdentity = s.contains("tao la ai") || s.contains("tôi là ai") || s.contains("toi la ai");
-        boolean looksCelebrity = s.contains("son tung") || s.contains("sơn tùng");
-
-        return looksMath || looksIdentity || looksCelebrity;
+        return looksMath || looksIdentity || looksCelebrity || asksWorldKnowledge;
     }
 
     /**
-     * US17: keyword-only validation
+     * Check bổ sung để đảm bảo chỉ hỗ trợ domain lập trình.
+     * Cho pass nếu:
+     * - keyword chứa programming term phổ biến
+     * - hoặc context/material có dấu hiệu là tài liệu lập trình
      */
-    private String validateKeywords(String raw) {
-        String s = safe(raw).trim();
-        if (s.isBlank()) throw badRequest("Vui lòng nhập từ khóa");
+    private boolean looksProgrammingRelated(String keywords, String materialText) {
+        String normalizedKeywords = normalize(keywords);
+        List<String> tokens = extractMeaningfulTokens(keywords);
 
-        if (s.length() > MAX_KEYWORDS_CHARS)
-            throw badRequest("Từ khóa quá dài");
+        boolean keywordLooksProgramming = PROGRAMMING_TERMS.stream()
+                .anyMatch(normalizedKeywords::contains);
 
-        if (s.contains("\n") || s.contains("\r") || s.contains("\t"))
-            throw badRequest("Không được dán nguyên câu hỏi");
+        boolean tokenLooksProgramming = tokens.stream()
+                .anyMatch(PROGRAMMING_TERMS::contains);
 
-        if (s.matches(".*[?.!:;].*"))
-            throw badRequest("Chỉ nhập từ khóa, không nhập dạng câu hỏi");
+        String hay = normalize(safe(materialText));
+        boolean materialLooksProgramming = PROGRAMMING_TERMS.stream()
+                .anyMatch(hay::contains);
 
-        if (!s.matches("^[\\p{L}\\p{N}\\s,_\\-+/]+$"))
-            throw badRequest("Từ khóa chứa ký tự không hợp lệ");
-
-        String[] words = s.split("\\s+");
-        if (words.length > MAX_KEYWORDS_WORDS)
-            throw badRequest("Quá nhiều từ khóa");
-
-        return String.join(" ", words);
+        return keywordLooksProgramming || tokenLooksProgramming || materialLooksProgramming;
     }
+
+    // ================= RELEVANCE / CONTEXT =================
+
     private List<String> extractMeaningfulTokens(String keywords) {
         String norm = normalizeSpaces(keywords);
-        if (norm.isBlank()) return List.of();
+        if (norm.isBlank()) {
+            return List.of();
+        }
 
         return Arrays.stream(norm.split("\\s+"))
-                .map(this::normalize)           // lowercase + NFKC
+                .map(this::normalize)
                 .map(String::trim)
                 .filter(t -> !t.isBlank())
                 .filter(t -> t.length() >= 3)
-                // ✅ token phải có chữ cái
                 .filter(t -> t.matches(".*\\p{L}+.*"))
                 .filter(t -> !STOP_WORDS.contains(t))
                 .distinct()
@@ -258,116 +297,213 @@ public class ChatbotServiceImpl implements ChatbotService {
     }
 
     private int countKeywordHits(String text, String keywords) {
-        if (text == null || text.isBlank()) return 0;
+        if (text == null || text.isBlank()) {
+            return 0;
+        }
 
         String hay = normalize(text);
         List<String> tokens = extractMeaningfulTokens(keywords);
 
-        // nếu toàn stopwords / không meaningful => coi như out-of-scope luôn
-        if (tokens.isEmpty()) return 0;
+        if (tokens.isEmpty()) {
+            return 0;
+        }
 
         int hits = 0;
-        for (String t : tokens) {
-            if (hay.contains(t)) hits++;
+        for (String token : tokens) {
+            if (hay.contains(token)) {
+                hits++;
+            }
         }
         return hits;
     }
 
     private String buildContext(String extractedText, String keywords) {
-        if (extractedText == null || extractedText.isBlank()) return "";
+        if (extractedText == null || extractedText.isBlank()) {
+            return "";
+        }
 
         List<String> tokens = extractMeaningfulTokens(keywords);
-        if (tokens.isEmpty()) return "";
+        if (tokens.isEmpty()) {
+            return "";
+        }
 
         StringBuilder sb = new StringBuilder();
-        for (String para : extractedText.split("\\n\\s*\\n")) {
-            String pNorm = normalize(para);
-            if (tokens.stream().anyMatch(pNorm::contains)) {
-                sb.append(para).append("\n---\n");
-                if (sb.length() > MAX_CONTEXT_CHARS) break;
+        String[] paragraphs = extractedText.split("\\n\\s*\\n");
+
+        for (String para : paragraphs) {
+            String normalizedPara = normalize(para);
+            if (tokens.stream().anyMatch(normalizedPara::contains)) {
+                sb.append(para.trim()).append("\n---\n");
+                if (sb.length() >= MAX_CONTEXT_CHARS) {
+                    break;
+                }
             }
         }
-        return truncate(sb.toString(), MAX_CONTEXT_CHARS);
+
+        return truncate(sb.toString().trim(), MAX_CONTEXT_CHARS);
     }
 
-    /**
-     * 🔒 STRICT IN-SCOPE PROMPT
-     * - AI CHỈ được trả lời về khái niệm xuất hiện TRỰC TIẾP trong NGỮ CẢNH
-     * - Bất kỳ từ khóa nào KHÔNG có trong ngữ cảnh → PHẢI TỪ CHỐI
-     * - Không suy luận, không kiến thức phổ thông
-     */
+    // ================= PROMPT =================
+
     private String buildPrompt(String keywords, String context) {
         return """
-                Bạn là trợ giảng hỗ trợ học viên TRONG PHẠM VI TÀI LIỆU HIỆN TẠI.
+VAI TRÒ
+Bạn là trợ giảng AI cho nền tảng học lập trình.
 
-                NGUYÊN TẮC TUYỆT ĐỐI (PHẢI TUÂN THỦ):
-                - CHỈ sử dụng thông tin CÓ TRONG NGỮ CẢNH bên dưới.
-                - KHÔNG dùng kiến thức phổ thông, kiến thức đời sống, hay suy luận ngoài tài liệu.
-                - Nếu TỪ KHÓA KHÔNG XUẤT HIỆN RÕ RÀNG trong NGỮ CẢNH → PHẢI TỪ CHỐI TRẢ LỜI.
-                - KHÔNG trả lời các câu hỏi như: toán học cơ bản, người nổi tiếng, định danh cá nhân,
-                  kiến thức ngoài bài học (ví dụ: "1+1 bằng mấy", "tao là ai", "sơn tùng là ai", ...).
+Nhiệm vụ của bạn là giúp học viên GỢI NHỚ lại các KHÁI NIỆM lập trình
+dựa trên nội dung của tài liệu đang học.
 
-                ĐỊNH DẠNG BẮT BUỘC KHI TRẢ LỜI:
-                - Chỉ đưa GỢI Ý MƠ HỒ, không giải thích chi tiết.
-                - 3 đến 5 gạch đầu dòng.
-                - Mỗi gạch đầu dòng tối đa 12 từ.
-                - Mỗi dòng bắt đầu bằng "- ".
-                - KHÔNG đáp án, KHÔNG chọn A/B/C/D, KHÔNG hướng dẫn từng bước.
+Bạn KHÔNG giải bài và KHÔNG cung cấp đáp án.
 
-                TRƯỜNG HỢP NGOÀI PHẠM VI:
-                - Nếu từ khóa không nằm trong ngữ cảnh → trả lời DUY NHẤT câu sau:
-                  "Nội dung này không nằm trong tài liệu hiện tại nên mình không thể hỗ trợ."
+================================================
+PHẠM VI KIẾN THỨC
+================================================
+Chỉ hỗ trợ các chủ đề liên quan đến LẬP TRÌNH.
 
-                TỪ KHÓA:
-                %s
+Ví dụ:
+- khái niệm lập trình
+- cấu trúc dữ liệu
+- thuật toán
+- OOP
+- API
+- database
+- kiến trúc phần mềm
+- thuật ngữ lập trình
 
-                NGỮ CẢNH (TRÍCH TỪ TÀI LIỆU):
-                %s
+Nếu từ khóa không liên quan đến lập trình → từ chối trả lời.
 
-                TRẢ LỜI:
-                """.formatted(keywords, context);
+================================================
+NGUỒN THÔNG TIN DUY NHẤT
+================================================
+Bạn CHỈ được sử dụng thông tin xuất hiện trong NGỮ CẢNH bên dưới.
+
+KHÔNG được:
+- sử dụng kiến thức bên ngoài
+- suy đoán
+- tự bổ sung kiến thức
+- trả lời bằng kiến thức phổ thông
+
+Nếu từ khóa KHÔNG xuất hiện rõ trong ngữ cảnh → phải từ chối trả lời.
+
+================================================
+MỤC TIÊU HỖ TRỢ HỌC TẬP
+================================================
+Mục tiêu của bạn là giúp học viên TỰ NHỚ lại kiến thức.
+
+Bạn chỉ nên đưa ra:
+- gợi ý về bản chất khái niệm
+- gợi ý về vai trò của khái niệm
+- gợi ý về ngữ cảnh sử dụng của khái niệm
+
+KHÔNG được:
+- giải thích đầy đủ
+- đưa định nghĩa hoàn chỉnh
+- mô tả quy trình
+- giải bài tập
+- mở rộng sang nội dung ngoài khái niệm
+
+Hãy coi câu trả lời như một "gợi ý để học viên tự nhớ lại khái niệm".
+
+================================================
+NHỮNG ĐIỀU BỊ CẤM
+================================================
+TUYỆT ĐỐI KHÔNG:
+
+- viết code
+- đưa ví dụ code
+- mô tả thuật toán
+- hướng dẫn từng bước
+- giải bài tập
+- tiết lộ đáp án quiz
+- nói đáp án A/B/C/D
+- đưa ra lời giải chi tiết
+- cung cấp implementation
+
+================================================
+ĐỊNH DẠNG CÂU TRẢ LỜI (BẮT BUỘC)
+================================================
+Câu trả lời PHẢI:
+
+- gồm 3 đến 5 gạch đầu dòng
+- mỗi dòng tối đa 12 từ
+- mỗi dòng bắt đầu bằng "- "
+- chỉ mô tả khái niệm một cách mơ hồ
+- không được viết thành định nghĩa hoàn chỉnh
+
+Ví dụ phong cách đúng:
+
+- Liên quan đến cách dữ liệu được tổ chức trong chương trình
+- Thường gắn với vai trò lưu trữ hoặc xử lý thông tin
+- Hay xuất hiện trong thao tác với tập hợp dữ liệu
+- Có ý nghĩa trong cách chương trình vận hành logic
+
+================================================
+TRƯỜNG HỢP NGOÀI PHẠM VI
+================================================
+Nếu từ khóa không nằm trong tài liệu hoặc không liên quan lập trình,
+hãy trả lời DUY NHẤT câu sau:
+
+"%s"
+
+Không được thêm bất kỳ nội dung nào khác.
+
+================================================
+QUY TẮC CHỐNG LỘ ĐÁP ÁN
+================================================
+Nếu học viên hỏi:
+- đáp án đúng là gì
+- chọn đáp án nào
+- code lời giải
+- cách giải bài
+
+Bạn phải trả lời:
+
+"%s"
+
+================================================
+TỪ KHÓA
+================================================
+%s
+
+================================================
+NGỮ CẢNH TỪ TÀI LIỆU
+================================================
+%s
+
+================================================
+TRẢ LỜI
+================================================
+""".formatted(OUT_OF_SCOPE_MESSAGE, NO_ANSWER_MESSAGE, keywords, context);
     }
 
-    /**
-     * ✅ Post-filter:
-     * - chặn đáp án / giải chi tiết
-     * - normalize bullet về "- "
-     * - cắt ngắn bullet, giới hạn số dòng
-     * - ✅ nếu AI không tuân thủ "ngoài phạm vi" → ép về notInMaterialAnswer
-     */
+    // ================= OUTPUT FILTER =================
+
     private String postFilter(String answer, String keywords) {
-        if (answer == null) return fallbackVagueHint(keywords);
+        if (answer == null || answer.isBlank()) {
+            return fallbackVagueHint(keywords);
+        }
 
         String a = answer.trim();
         String lower = a.toLowerCase(Locale.ROOT);
 
-        // hard blocks for "answer revealing"
-        if (lower.contains("đáp án") || lower.contains("correct answer")
-                || lower.contains("chọn đáp án") || lower.contains("choose option")
-                || lower.contains("a)") || lower.contains("b)") || lower.contains("c)") || lower.contains("d)")
-                || lower.contains("option a") || lower.contains("option b")) {
-            return "Mình không thể đưa ra đáp án. Hãy thử suy nghĩ dựa trên các khái niệm liên quan.";
+        if (containsAnswerLeak(lower)) {
+            return NO_ANSWER_MESSAGE;
         }
 
-        // if too long / too detailed patterns => fallback
-        if (a.length() > MAX_REPLY_CHARS * 2
-                || lower.contains("bước 1") || lower.contains("step 1")
-                || lower.contains("đầu tiên") || lower.contains("sau đó")
-                || lower.contains("ví dụ") || lower.contains("example")
-                || lower.contains("công thức") || lower.contains("formula")
-                || lower.contains("code") || lower.contains("implementation")) {
+        if (containsTooDetailedPattern(a, lower)) {
             return fallbackVagueHint(keywords);
         }
 
-        // normalize bullets
+        if (matchesOutOfScopeReply(lower)) {
+            return OUT_OF_SCOPE_MESSAGE;
+        }
+
         a = normalizeBullets(a);
 
-        // ensure it is bullet list; if not, fallback to vague bullet template
         if (!a.contains("\n") && !a.startsWith("- ")) {
             return fallbackVagueHint(keywords);
         }
 
-        // trim to max bullets + shorten each bullet
         List<String> lines = Arrays.stream(a.split("\\r?\\n"))
                 .map(String::trim)
                 .filter(s -> !s.isBlank())
@@ -375,23 +511,19 @@ public class ChatbotServiceImpl implements ChatbotService {
 
         List<String> bullets = new ArrayList<>();
         for (String line : lines) {
-            String b = line;
-
-            // only keep bullet-like content, convert if needed
-            if (b.startsWith("- ")) {
-                b = b.substring(2).trim();
-            } else if (b.startsWith("* ")) {
-                b = b.substring(2).trim();
-            } else if (b.startsWith("•")) {
-                b = b.substring(1).trim();
-            } else {
-                // skip non-bullet fluff
+            String bullet = extractBulletContent(line);
+            if (bullet == null || bullet.isBlank()) {
                 continue;
             }
 
-            b = shortenToWords(b, 12);
-            if (!b.isBlank()) bullets.add("- " + b);
-            if (bullets.size() >= MAX_BULLETS) break;
+            bullet = shortenToWords(bullet, 12);
+            if (!bullet.isBlank()) {
+                bullets.add("- " + bullet);
+            }
+
+            if (bullets.size() >= MAX_BULLETS) {
+                break;
+            }
         }
 
         if (bullets.size() < MIN_BULLETS) {
@@ -399,102 +531,158 @@ public class ChatbotServiceImpl implements ChatbotService {
         }
 
         String out = String.join("\n", bullets);
-        out = truncate(out, MAX_REPLY_CHARS);
-        return out;
+        return truncate(out, MAX_REPLY_CHARS);
+    }
+
+    private boolean containsAnswerLeak(String lower) {
+        return lower.contains("đáp án")
+                || lower.contains("correct answer")
+                || lower.contains("chọn đáp án")
+                || lower.contains("choose option")
+                || lower.contains("đáp án đúng")
+                || lower.contains("option a")
+                || lower.contains("option b")
+                || lower.contains("option c")
+                || lower.contains("option d")
+                || lower.contains("a)")
+                || lower.contains("b)")
+                || lower.contains("c)")
+                || lower.contains("d)");
+    }
+
+    private boolean containsTooDetailedPattern(String answer, String lower) {
+        return answer.length() > MAX_REPLY_CHARS * 2
+                || lower.contains("bước 1")
+                || lower.contains("step 1")
+                || lower.contains("đầu tiên")
+                || lower.contains("sau đó")
+                || lower.contains("ví dụ")
+                || lower.contains("example")
+                || lower.contains("công thức")
+                || lower.contains("formula")
+                || lower.contains("code")
+                || lower.contains("implementation")
+                || lower.contains("hoạt động như sau")
+                || lower.contains("quá trình")
+                || lower.contains("cơ chế")
+                || lower.contains("chi tiết")
+                || lower.contains("cụ thể")
+                || lower.contains("định nghĩa")
+                || lower.contains("là một")
+                || lower.contains("là cấu trúc")
+                || lower.contains("được sử dụng để");
+    }
+
+    private boolean matchesOutOfScopeReply(String lower) {
+        return lower.equals(OUT_OF_SCOPE_MESSAGE.toLowerCase(Locale.ROOT))
+                || lower.contains("không nằm trong tài liệu hiện tại")
+                || lower.contains("không thể hỗ trợ");
+    }
+
+    private String extractBulletContent(String line) {
+        if (line.startsWith("- ")) {
+            return line.substring(2).trim();
+        }
+        if (line.startsWith("* ")) {
+            return line.substring(2).trim();
+        }
+        if (line.startsWith("•")) {
+            return line.substring(1).trim();
+        }
+        return null;
     }
 
     private String fallbackVagueHint(String keywords) {
-        // template: vague + short + bullet list
-        String[] ks = normalizeSpaces(keywords).split("\\s+");
-        String k1 = ks.length > 0 ? ks[0] : "khái niệm";
-        String k2 = ks.length > 1 ? ks[1] : "ngữ cảnh";
+        String[] parts = normalizeSpaces(keywords).split("\\s+");
+        String k1 = parts.length > 0 ? parts[0] : "khái niệm";
+        String k2 = parts.length > 1 ? parts[1] : "ngữ cảnh";
+
         return String.join("\n",
-                "- Xác định " + k1 + " đang được dùng theo nghĩa nào",
-                "- Liên hệ " + k2 + " với mục tiêu/ý chính đoạn học",
-                "- Nghĩ về điều kiện, ràng buộc hoặc trường hợp đặc biệt",
-                "- So sánh với khái niệm gần giống để tránh nhầm",
-                "- Tự kiểm tra: định nghĩa, vai trò, và khi nào áp dụng"
+                "- Liên quan đến bản chất và vai trò của " + k1,
+                "- Thường gắn với cách dữ liệu hoặc logic được tổ chức",
+                "- Có thể xuất hiện cùng các khái niệm gần với " + k2,
+                "- Nên nhớ mục đích sử dụng hơn là chi tiết triển khai",
+                "- Gắn với ngữ cảnh sử dụng trong chương trình"
         );
     }
 
-    private String normalizeBullets(String s) {
-        // convert common bullet formats to "- "
-        String x = s.replace("\r\n", "\n");
+    private String normalizeBullets(String input) {
+        String x = input.replace("\r\n", "\n");
 
-        // numbered list -> bullet
         x = x.replaceAll("(?m)^\\s*\\d+\\)\\s*", "- ");
         x = x.replaceAll("(?m)^\\s*\\d+\\.\\s*", "- ");
-
-        // asterisks/bullets -> hyphen
         x = x.replaceAll("(?m)^\\s*\\*\\s+", "- ");
         x = x.replaceAll("(?m)^\\s*•\\s+", "- ");
-
-        // ensure lines that begin with "-" have a space
         x = x.replaceAll("(?m)^\\s*-\\s*", "- ");
 
         return x.trim();
     }
 
-    private String shortenToWords(String s, int maxWords) {
-        String t = normalizeSpaces(s);
+    private String shortenToWords(String text, int maxWords) {
+        String cleaned = normalizeSpaces(text)
+                .replaceAll("[,;:.!?]+$", "");
 
-        // remove trailing punctuation
-        t = t.replaceAll("[\\s]+", " ").trim();
-        t = t.replaceAll("[,;:.!?]+$", "");
-
-        String[] words = t.split(" ");
-        if (words.length <= maxWords) return t;
+        String[] words = cleaned.split(" ");
+        if (words.length <= maxWords) {
+            return cleaned;
+        }
 
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < maxWords; i++) {
-            if (i > 0) sb.append(" ");
+            if (i > 0) {
+                sb.append(" ");
+            }
             sb.append(words[i]);
         }
         return sb.toString();
     }
 
-    private String normalizeSpaces(String s) {
-        return safe(s).replaceAll("\\s+", " ").trim();
-    }
+    // ================= DTO MAPPER =================
 
-    private ChatMessageResponse toMessageResponse(ChatMessage m) {
-        ChatMessageResponse r = new ChatMessageResponse();
-        r.setId(m.getId());
-        r.setSender(m.getSender());
-        r.setContent(m.getContent());
-        r.setCreatedAt(m.getCreatedAt());
-        return r;
+    private ChatMessageResponse toMessageResponse(ChatMessage message) {
+        ChatMessageResponse response = new ChatMessageResponse();
+        response.setId(message.getId());
+        response.setSender(message.getSender());
+        response.setContent(message.getContent());
+        response.setCreatedAt(message.getCreatedAt());
+        return response;
     }
 
     // ================= UTIL =================
 
-    private String normalize(String s) {
-        return Normalizer.normalize(s, Normalizer.Form.NFKC)
+    private String normalize(String value) {
+        return Normalizer.normalize(safe(value), Normalizer.Form.NFKC)
                 .toLowerCase(Locale.ROOT);
     }
 
-    private String truncate(String s, int max) {
-        if (s == null || s.length() <= max) return s;
-        return s.substring(0, max) + "...";
+    private String normalizeSpaces(String value) {
+        return safe(value).replaceAll("\\s+", " ").trim();
     }
 
-    private String safe(String s) {
-        return s == null ? "" : s;
+    private String truncate(String value, int max) {
+        if (value == null || value.length() <= max) {
+            return value;
+        }
+        return value.substring(0, max) + "...";
     }
 
-    private ResponseStatusException badRequest(String m) {
-        return new ResponseStatusException(HttpStatus.BAD_REQUEST, m);
+    private String safe(String value) {
+        return value == null ? "" : value;
     }
 
-    private ResponseStatusException unauthorized(String m) {
-        return new ResponseStatusException(HttpStatus.UNAUTHORIZED, m);
+    private ResponseStatusException badRequest(String message) {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
     }
 
-    private ResponseStatusException forbidden(String m) {
-        return new ResponseStatusException(HttpStatus.FORBIDDEN, m);
+    private ResponseStatusException unauthorized(String message) {
+        return new ResponseStatusException(HttpStatus.UNAUTHORIZED, message);
     }
 
-    private ResponseStatusException notFound(String m) {
-        return new ResponseStatusException(HttpStatus.NOT_FOUND, m);
+    private ResponseStatusException forbidden(String message) {
+        return new ResponseStatusException(HttpStatus.FORBIDDEN, message);
+    }
+
+    private ResponseStatusException notFound(String message) {
+        return new ResponseStatusException(HttpStatus.NOT_FOUND, message);
     }
 }
